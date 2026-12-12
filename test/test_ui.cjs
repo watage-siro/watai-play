@@ -340,6 +340,9 @@ async function checkWorkerMessages(failures) {
   assert(byId.nextEvent.disabled && byId.banner.textContent.includes('終局') &&
     byId.final.style.display === 'none', 'end game stays in review');
   // << >> jump between my decision points (here: my dahai at pos 12).
+  const press = (el, type) =>
+    (el._listeners[type] || []).forEach(fn => fn({ preventDefault() {} }));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
   assert(byId.nextDecision.disabled && !byId.prevDecision.disabled,
     'no next decision at the end');
   byId.prevDecision.click();
@@ -349,27 +352,32 @@ async function checkWorkerMessages(failures) {
   byId.nextEvent.click(); byId.nextEvent.click();
   assert(run('replay.pos === 14') && !byId.prevDecision.disabled,
     'stepping past the decision re-enables <<');
+  // One tap = one jump: the trailing click after pointerup must
+  // not fire again, even when it arrives a macrotask later (the
+  // iOS >> double-jump bug).
+  press(byId.prevDecision, 'pointerdown');
+  assert(run('replay.pos === 12'), '<< press jumps once');
+  press(byId.prevDecision, 'pointerup');
+  await sleep(20);
   byId.prevDecision.click();
-  assert(run('replay.pos === 12'), '<< returns to the decision');
+  assert(run('replay.pos === 12'),
+    '<< trailing click suppressed, pos=' + run('replay.pos'));
   // Long-press repeat on the step buttons: press steps once, the
   // trailing click is suppressed, holding only starts repeating
-  // after the 2s lag, then repeats fast, release stops it.
-  const press = (el, type) =>
-    (el._listeners[type] || []).forEach(fn => fn({ preventDefault() {} }));
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-  assert(run('REPEAT_DELAY_MS === 2000 && REPEAT_INTERVAL_MS === 50'),
-    'repeat lag 2s, interval 50ms');
+  // after the 1s lag, then repeats fast, release stops it.
+  assert(run('REPEAT_DELAY_MS === 1000 && REPEAT_INTERVAL_MS === 50'),
+    'repeat lag 1s, interval 50ms');
   press(byId.nextEvent, 'pointerdown');
   assert(run('replay.pos === 13'), 'press steps once');
   press(byId.nextEvent, 'pointerup');
+  await sleep(20);
   byId.nextEvent.click();
   assert(run('replay.pos === 13'), 'trailing click suppressed');
-  await sleep(20);
   press(byId.nextEvent, 'pointerdown');
   await sleep(600);
   assert(run('replay.pos === 14'),
-    'no repeat before the 2s lag, pos=' + run('replay.pos'));
-  await sleep(1700);
+    'no repeat before the 1s lag, pos=' + run('replay.pos'));
+  await sleep(800);
   const heldPos = run('replay.pos');
   assert(heldPos >= 16, 'holding past the lag repeats fast, pos=' + heldPos);
   press(byId.nextEvent, 'pointerup');
@@ -532,11 +540,14 @@ assert(panelA.includes('ロン（放銃') && panelA.includes('+8000') &&
   panelA.includes('-8000') && panelA.includes('43000'),
   'A: ron sub-line and seat deltas: ' + panelA);
 assert($id('banner').textContent === 'ロン' &&
-  $id('banner').style.display === 'block' &&
+  $id('banner').style.display === 'none' &&
   String($id('winPanel').style.animation).includes('800ms') &&
-  String($id('winPanel').style.animation).includes('1500ms'),
-  'A: ロン word first, panel fades in after 1.5s: ' +
+  String($id('winPanel').style.animation).includes('2200ms'),
+  'A: winning tile first, ロン word after a beat, panel fades ' +
+  'in 1.5s after the word: ' +
   $id('banner').textContent + ' / ' + $id('winPanel').style.animation);
+assert(!panelA.includes('裏ドラ表示牌'),
+  'A: no ura indicators on a non-riichi win: ' + panelA);
 startKyoku(HAND13);
 srcs = imgSrcs($id('handR'));
 assert(srcs.length === 13 && srcs.every((s) => s.includes('Back')),
@@ -1221,10 +1232,11 @@ assert(panelM.includes('満貫 4000点∀'),
   'M: dealer mangan tsumo is per-payer + ∀: ' + panelM);
 assert(['立直','一発','門前清自摸和','ドラ','赤ドラ'].every((x) => panelM.includes(x)),
   'M: yaku/dora rows: ' + panelM);
-assert(dwellM === WIN_DWELL_MS && WIN_PANEL_DELAY_MS === 1500 &&
+assert(dwellM === WIN_DWELL_MS && WIN_WORD_DELAY_MS === 700 &&
+  WIN_PANEL_DELAY_MS === 1500 &&
   WIN_PANEL_FADE_MS === 800 && WIN_PANEL_READ_MS === 4000 &&
-  WIN_DWELL_MS === 6300,
-  'M: win dwell 1.5s word + 0.8s fade + 4s read = 6.3s, got ' + dwellM);
+  WIN_DWELL_MS === 7000,
+  'M: win dwell 0.7s beat + 1.5s word + 0.8s fade + 4s read = 7s, got ' + dwellM);
 startKyoku(HAND13);
 assert($id('winPanel').style.display === 'none',
   'M: panel clears at the next kyoku');
@@ -1235,7 +1247,7 @@ const panelN = $id('winPanel').innerHTML;
 assert($id('winPanel').style.display === 'flex' &&
   panelN.includes('流し満貫 2000-4000') && panelN.includes('+6000'),
   'M: ko nagashi panel split notation: ' + panelN);
-assert(dwellN === WIN_DWELL_MS, 'M: nagashi dwell 6.3s, got ' + dwellN);
+assert(dwellN === WIN_DWELL_MS, 'M: nagashi dwell 7s, got ' + dwellN);
 assert($id('banner').textContent === '流し満貫',
   'M: 流し満貫 word shown before the panel, got ' + $id('banner').textContent);
 // Double ron: both winners in the word banner and the panel.
@@ -1283,6 +1295,21 @@ onEvent({ type: 'ryukyoku', reason: 'nagashi mangan',
   nagashi: 0, deltas: [8000, -4000, -4000], scores: [43000, 31000, 31000] });
 assert($id('winPanel').innerHTML.includes('流し満貫 4000点∀'),
   'M: dealer nagashi 4000点∀: ' + $id('winPanel').innerHTML);
+startKyoku(HAND13);
+// Riichi win: ura-dora indicator tiles under the yaku rows
+// (kan ura included: two markers here), ura row matches.
+onEvent({ type: 'hora_detail', actor: 1, han: 4, fu: 30, yakuman: 0,
+  yaku: [{name:'riichi',han:1},{name:'tanyao',han:1}],
+  dora: 0, akadora: 0, nukidora: 0, uradora: 2,
+  ura_markers: ['3p', 'F'], tehai: HAND13.slice(0, 11), pai: '4s' });
+onEvent({ type: 'hora', actor: 1, target: 0, pai: '4s',
+  deltas: [-7700, 7700, 0] });
+onEvent({ type: 'hora_scores', scores: [27300, 42700, 35000] });
+const panelU = $id('winPanel').innerHTML;
+assert(panelU.includes('裏ドラ表示牌') &&
+  panelU.includes('tiles/Pin3.svg') && panelU.includes('tiles/Hatsu.svg') &&
+  panelU.includes('裏ドラ') && panelU.includes('2飜'),
+  'M: ura indicators shown on riichi win: ' + panelU);
 startKyoku(HAND13);
 // Title tiers.
 assert(winTitle({han:6,fu:30}, '12000点') === '跳満 12000点', 'M: haneman');

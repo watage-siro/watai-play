@@ -15,20 +15,20 @@
 //     reveal it during the win presentation), the hand's fu /
 //     han / yakuman count, and the yaku list with the dora /
 //     akadora / nukidora / uradora breakdown for the Tenhou-style
-//     result panel. Uradora is the reconciled han minus everything
-//     visible, so the rows always sum to the displayed han (within
-//     a payment plateau it can undercount by the same 1 han the
-//     han itself can).
+//     result panel, plus the ura-dora indicator tiles themselves
+//     on a riichi win (ura_markers) so the panel can flip them.
 //   * fu/han are recomputed with the engine's own scoreHand on the
 //     tracked state, mirroring sim/engine.cpp's evalWin (including
-//     the situational-yaku path). The only inputs the event stream
-//     cannot carry are the ura-dora indicators, so the recomputed
-//     han is reconciled against the actual points moved: with fu
-//     exact (fu never depends on dora), the true han is the one
-//     whose paymentsFor total equals the points the winner actually
-//     received. Within a payment plateau (6-7 han, 8-10, 11-12) an
-//     ura-only difference of 1 han is not identifiable from the
-//     points; the smallest matching han is reported then.
+//     the situational-yaku path). The event stream never carries
+//     the ura-dora indicators, but the wall is deterministic from
+//     the start_game seed + kyoku ordinal, so the tracker rebuilds
+//     it exactly as sim/engine.cpp's buildWall does (same binary,
+//     same std::shuffle) and reads the ura indicators off the dead
+//     wall. The rebuild is verified against the dealt hands and
+//     the dora marker; on any mismatch it falls back to the old
+//     behaviour (han reconciled against the actual points moved,
+//     uradora = reconciled han minus everything visible, which
+//     can undercount by 1 han inside a payment plateau).
 //   * after every event that changes a concealed hand it posts a
 //     "hands" event (posted just BEFORE the triggering event line,
 //     like hora_detail): every player's concealed tiles plus each
@@ -39,8 +39,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <ostream>
+#include <random>
 #include <streambuf>
 #include <string>
 #include <vector>
@@ -149,7 +151,11 @@ public:
 
     void process(const json& e) {
         const std::string type = e.value("type", std::string());
-        if (type == "start_kyoku") resetKyoku(e);
+        if (type == "start_game") {
+            seed_ = e.value("seed", uint64_t{0});
+            kyokuOrdinal_ = 0;
+        }
+        else if (type == "start_kyoku") resetKyoku(e);
         else if (type == "tsumo") onTsumo(e);
         else if (type == "dahai") onDahai(e);
         else if (type == "reach") onReach(e);
@@ -200,6 +206,65 @@ private:
         callsMade_ = 0;
         drawable_ = 55; // 108 - 14 dead wall - 39 dealt
         rinshanPending_ = -1;
+        rebuildWall();
+        ++kyokuOrdinal_;
+    }
+
+    // Rebuild this kyoku's wall exactly as sim/engine.cpp does
+    // (playHanchan's splitmix64 seed derivation + buildWall's
+    // tile order and shuffle) so the ura-dora indicators can be
+    // read off the dead wall at a riichi win. Verified against
+    // the dealt hands and the initial dora marker; wallOk_ stays
+    // false on any mismatch and the ura display / exact ura han
+    // are skipped then.
+    void rebuildWall() {
+        wallOk_ = false;
+        wall_.clear();
+        auto add = [&](int type, int n) {
+            for (int i = 0; i < n; ++i) wall_.push_back({type, false});
+        };
+        add(0, 4); // 1m
+        add(8, 4); // 9m
+        for (int t = 9; t <= 17; ++t) add(t, 4);  // pinzu
+        for (int t = 18; t <= 26; ++t) add(t, 4); // souzu
+        for (int t = 27; t <= 33; ++t) add(t, 4); // honors
+        bool doneP = false, doneS = false;
+        for (auto& t : wall_) {
+            if (t.type == 13 && !doneP) { t.red = true; doneP = true; }
+            if (t.type == 22 && !doneS) { t.red = true; doneS = true; }
+            if (doneP && doneS) break;
+        }
+        uint64_t x = seed_ +
+            0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(kyokuOrdinal_ + 1);
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        const uint64_t wallSeed = x ^ (x >> 31);
+        std::mt19937_64 rng(wallSeed);
+        std::shuffle(wall_.begin(), wall_.end(), rng);
+        if (wall_.size() != 108) return;
+        if (doraInd_.empty() || wall_[98].type != doraInd_[0]) return;
+        for (int p = 0; p < 3; ++p) {
+            if (hand_[p].size() != 13) return;
+            for (int i = 0; i < 13; ++i) {
+                const PhysTile& dealt = wall_[p * 13 + i];
+                if (dealt.type != hand_[p][i].type ||
+                    dealt.red != hand_[p][i].red)
+                    return;
+            }
+        }
+        wallOk_ = true;
+    }
+
+    // Ura-dora indicator types for the indicators revealed so
+    // far (dead wall slots 99, 101, ...), mirroring the engine's
+    // uraTypes(). Empty when the wall rebuild did not verify.
+    std::vector<int> uraIndicatorTypes() const {
+        std::vector<int> v;
+        if (!wallOk_) return v;
+        for (size_t k = 0; k < doraInd_.size(); ++k)
+            v.push_back(wall_[99 + 2 * k].type);
+        return v;
     }
 
     void setScores(const json& e) {
@@ -374,20 +439,41 @@ private:
             ctx.chiihou = (w != dealer_);
         }
         ctx.doraIndicators = doraInd_;
-        // ctx.uraIndicators stays empty: the event stream never
-        // reveals them. The han is reconciled against the actual
-        // points below instead.
+        // From the rebuilt wall (empty when unverified, the old
+        // fallback). scoreHand counts them only on a riichi win,
+        // like the engine's evalWin.
+        const std::vector<int> uraInd = uraIndicatorTypes();
+        ctx.uraIndicators = uraInd;
         ctx.nukidora = nuki_[w];
         ctx.redFives = redFives;
         const std::vector<sanma::Meld> melds = toScoreMelds(melds_[w]);
         const bool dealerWin = (w == dealer_);
 
+        // Exact uradora count from the rebuilt wall (riichi wins
+        // only; scoreHand folds it into sr.dora, so it is split
+        // back out below). -1 when the wall did not verify: the
+        // reconciliation-derived fallback further down applies.
+        int uraExact = -1;
+        if (wallOk_) {
+            uraExact = 0;
+            if (riichi_[w]) {
+                Counts full = fullCounts(hand_[w], melds_[w]);
+                if (!tsumo && win.type >= 0) full[win.type]++;
+                for (int ind : uraInd) {
+                    const int type = doraFromIndicator(ind);
+                    uraExact += full[type];
+                    if (type == sanma::kNorth)
+                        uraExact += nuki_[w]; // stacking, as B8
+                }
+            }
+        }
+
         int han = 0, fu = 0, yakuman = 0;
         // Yaku rows for the result panel: scoreHand's list (romaji
         // keys, the page maps them to Japanese) plus the
         // situational yaku evalWin adds on top. Dora counts ride
-        // along separately; uradora is derived after the han
-        // reconciliation below.
+        // along separately; uradora is exact when the wall
+        // verified, else derived after the han reconciliation.
         std::vector<sanma::YakuHan> yakuRows;
         int doraN = 0, akaN = 0, nukiN = 0;
         const sanma::ScoreResult sr =
@@ -397,7 +483,7 @@ private:
             fu = sr.fu;
             yakuman = sr.yakuman;
             yakuRows = sr.yaku;
-            doraN = sr.dora;
+            doraN = sr.dora - (uraExact > 0 ? uraExact : 0);
             akaN = sr.akadora;
             nukiN = sr.nukidora;
             if (sit != Sit::None && yakuman == 0) ++han; // evalWin
@@ -422,11 +508,13 @@ private:
                     if (type == sanma::kNorth)
                         dora += nuki_[w];
                 }
+                if (uraExact > 0) dora += uraExact;
                 fu = f;
                 han = 1 + dora;
                 akaN = redFives;
                 nukiN = nuki_[w];
-                doraN = dora - akaN - nukiN;
+                doraN = dora - akaN - nukiN -
+                        (uraExact > 0 ? uraExact : 0);
             }
         }
         // The situational yaku is a row of its own (scoreHand does
@@ -509,11 +597,12 @@ private:
             yakuRows = split;
         }
 
-        // Uradora = reconciled han minus everything visible. The
-        // rows then always sum to the displayed han; inside a
-        // payment plateau the ura row can undercount by the same
-        // 1 han the han itself can. A negative remainder (the
-        // reconciliation picked a lower han) trims the dora rows.
+        // Uradora = han minus everything else. With a verified
+        // wall this reproduces uraExact exactly (scoreHand already
+        // counted it); without one it is the reconciled-han
+        // fallback, which can undercount by 1 han inside a payment
+        // plateau. Either way the rows sum to the displayed han.
+        // A negative remainder trims the dora rows.
         int uraN = 0;
         const bool kazoe = yakuman >= 1 && sr.yakuman == 0;
         if (sr.yakuman == 0 && han > 0) {
@@ -535,6 +624,12 @@ private:
         if (tsumo) removeOne(concealed, win);
         json tehai = json::array();
         for (const auto& tile : concealed) tehai.push_back(mjaiName(tile));
+        // Ura-dora indicator tiles for the result panel: riichi
+        // wins only, one per revealed indicator (kan ura included).
+        json uraMarkers = json::array();
+        if (riichi_[w] && wallOk_)
+            for (size_t k = 0; k < doraInd_.size(); ++k)
+                uraMarkers.push_back(mjaiName(wall_[99 + 2 * k]));
         postJson({{"type", "hora_detail"},
                   {"actor", w},
                   {"han", han},
@@ -546,6 +641,7 @@ private:
                   {"akadora", akaN},
                   {"nukidora", nukiN},
                   {"uradora", uraN},
+                  {"ura_markers", uraMarkers},
                   {"tehai", tehai},
                   {"pai", e.value("pai", "")}});
 
@@ -569,6 +665,10 @@ private:
     std::array<int, 3> dahaiCount_{}, liveDraws_{};
     std::array<Sit, 3> lastSit_{};
     std::vector<int> doraInd_;
+    uint64_t seed_ = 0;
+    int kyokuOrdinal_ = 0;
+    std::vector<PhysTile> wall_;
+    bool wallOk_ = false;
     int callsMade_ = 0;
     int drawable_ = 55;
     int rinshanPending_ = -1;

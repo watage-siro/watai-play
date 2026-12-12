@@ -306,6 +306,12 @@
   .wp-yaku { font-size: 4.2cqw; line-height: 1.5; min-width: 44cqw; }
   .wp-yaku div { display: flex; justify-content: space-between; gap: 6cqw; }
   .wp-yaku .wp-han { color: #fbd38d; }
+  /* Ura-dora indicators under the yaku rows (riichi wins only). */
+  .wp-ura {
+    display: flex; align-items: center; gap: 1cqw; margin-top: 1.6cqw;
+    font-size: 3.4cqw; color: #cbd5e0;
+  }
+  .wp-ura img { width: 4.05cqw; height: 5.4cqw; display: block; }
   .wp-seats {
     margin-top: auto; margin-bottom: 11cqw; font-size: 4cqw; line-height: 1.55;
     background: rgba(8,14,20,.72); border-radius: 1.6cqw; padding: 1.6cqw 3cqw;
@@ -987,26 +993,32 @@ function showAnalysis({req_id, data}) {
   panel.textContent = lines.join('\n');
 }
 // Step buttons repeat while held: one step on press, then after
-// a 2s hold a fast repeat until release (the long lag keeps a
+// a 1s hold a fast repeat until release (the lag keeps a
 // deliberate tap-and-hold from running away; single taps still
 // step immediately). The click that follows a pointer press is
-// suppressed (the press already acted); a keyboard click still
-// works. preventDefault + -webkit-touch-callout:none keep iOS
-// long-press selection / callout out of the way.
-const REPEAT_DELAY_MS = 2000;
+// suppressed by timestamp, not by a flag cleared on a timer:
+// on iOS the trailing click can arrive after a setTimeout(0)
+// has already run, which made >> jump twice per tap. A keyboard
+// click (no recent pointer press) still works. preventDefault
+// + -webkit-touch-callout:none keep iOS long-press selection /
+// callout out of the way.
+const REPEAT_DELAY_MS = 1000;
 const REPEAT_INTERVAL_MS = 50;
 function bindRepeat(id, fn) {
   const el = $(id);
-  let delay = null, timer = null, suppress = false;
+  let delay = null, timer = null, suppressUntil = 0;
   const stop = () => {
     clearTimeout(delay); clearInterval(timer);
     delay = timer = null;
-    setTimeout(() => { suppress = false; }, 0);
+    // The release click lands within a few hundred ms; keep
+    // suppressing well past it (also after a long hold, where
+    // the press itself is long past).
+    suppressUntil = Date.now() + 700;
   };
   el.addEventListener('pointerdown', (e) => {
     if (el.disabled) return;
     e.preventDefault();
-    suppress = true;
+    suppressUntil = Date.now() + 700;
     fn();
     delay = setTimeout(() => {
       timer = setInterval(() => {
@@ -1019,7 +1031,7 @@ function bindRepeat(id, fn) {
     el.addEventListener(t, stop);
   el.addEventListener('contextmenu', (e) => { e.preventDefault(); stop(); });
   el.addEventListener('click', (e) => {
-    if (suppress) { suppress = false; e.preventDefault(); return; }
+    if (Date.now() < suppressUntil) { e.preventDefault(); return; }
     fn();
   });
 }
@@ -1312,7 +1324,7 @@ function applyEvent(e) {
       S.winInfo[e.actor] = { han: e.han, fu: e.fu, yakuman: e.yakuman,
         kazoe: e.kazoe, yaku: e.yaku || [], dora: e.dora || 0,
         akadora: e.akadora || 0, nukidora: e.nukidora || 0,
-        uradora: e.uradora || 0 };
+        uradora: e.uradora || 0, uraMarkers: e.ura_markers || [] };
       S.reveal[e.actor] = e.tehai || [];
       S.revealPai[e.actor] = e.pai;
       break;
@@ -1414,15 +1426,18 @@ function moveLines(deltas) {
 }
 
 /* ---- Tenhou-style win / nagashi result panel ---- */
-// Presentation timing: first the revealed hand plus the word
-// ツモ / ロン / 流し満貫 for 1.5s, then the result panel fades
-// in over 0.8s and stays fully readable for 4s (the old dwell)
-// before auto-advancing. No OK button.
+// Presentation timing: the winning tile / revealed hand first,
+// a beat, then the word ツモ / ロン / 流し満貫 for 1.5s, then
+// the result panel fades in over 0.8s and stays fully readable
+// for 4s before auto-advancing. No OK button.
+const WIN_WORD_DELAY_MS = 700;
 const WIN_PANEL_DELAY_MS = 1500;
 const WIN_PANEL_FADE_MS = 800;
 const WIN_PANEL_READ_MS = 4000;
-const WIN_DWELL_MS = WIN_PANEL_DELAY_MS + WIN_PANEL_FADE_MS + WIN_PANEL_READ_MS;
+const WIN_DWELL_MS = WIN_WORD_DELAY_MS + WIN_PANEL_DELAY_MS +
+  WIN_PANEL_FADE_MS + WIN_PANEL_READ_MS;
 let winPanelTimer = null;
+let winWordTimer = null;
 
 function windName(p) {
   return { E: '東', S: '南', W: '西' }[windOf(p)];
@@ -1502,17 +1517,25 @@ function yakuRows(info) {
   return rows;
 }
 
-// blocks: [{title, sub, rows}] (two on a double ron); moves and
-// finalScores are per-seat; winners get the highlighted row.
-// bannerText (ツモ / ロン / 流し満貫) is shown over the revealed
-// hand first; the panel itself fades in after WIN_PANEL_DELAY_MS.
+// blocks: [{title, sub, rows, uraMarkers}] (two on a double
+// ron); moves and finalScores are per-seat; winners get the
+// highlighted row. The revealed hand shows first; bannerText
+// (ツモ / ロン / 流し満貫) appears over it after
+// WIN_WORD_DELAY_MS, and the panel fades in WIN_PANEL_DELAY_MS
+// after the word. uraMarkers (riichi wins only) render as the
+// ura-dora indicator tiles under the yaku rows.
 function showWinPanel(blocks, moves, finalScores, winners, bannerText) {
   hideCallBanner();
   const banner = $('banner');
   banner.textContent = bannerText || '';
   banner.classList.toggle('winword', !!bannerText);
   banner.classList.toggle('multi', !!bannerText && bannerText.includes('\n'));
-  banner.style.display = bannerText ? 'block' : 'none';
+  banner.style.display = 'none';
+  if (winWordTimer) clearTimeout(winWordTimer);
+  winWordTimer = bannerText ? setTimeout(() => {
+    winWordTimer = null;
+    banner.style.display = 'block';
+  }, WIN_WORD_DELAY_MS) : null;
   let html = '';
   for (const b of blocks) {
     html += '<div class="wp-title">' + b.title + '</div>' +
@@ -1520,6 +1543,11 @@ function showWinPanel(blocks, moves, finalScores, winners, bannerText) {
       b.rows.map((r) => '<div><span>' + r[0] +
         '</span><span class="wp-han">' + r[1] + '</span></div>').join('') +
       '</div>';
+    if (b.uraMarkers && b.uraMarkers.length)
+      html += '<div class="wp-ura"><span>裏ドラ表示牌</span>' +
+        b.uraMarkers.map((n) =>
+          '<img src="tiles/' + tileFile(n) + '" alt="' + n + '">').join('') +
+        '</div>';
   }
   html += '<div class="wp-seats">' + [0, 1, 2].map((p) =>
     '<div class="wp-seat' + (winners.includes(p) ? ' win' : '') + '">' +
@@ -1535,14 +1563,16 @@ function showWinPanel(blocks, moves, finalScores, winners, bannerText) {
   panel.style.animation = 'none';
   void panel.offsetWidth; // restart the fade-in animation
   panel.style.animation = 'win-panel-in ' + WIN_PANEL_FADE_MS +
-    'ms ease-out ' + WIN_PANEL_DELAY_MS + 'ms forwards';
+    'ms ease-out ' + (WIN_WORD_DELAY_MS + WIN_PANEL_DELAY_MS) +
+    'ms forwards';
   if (winPanelTimer) clearTimeout(winPanelTimer);
   winPanelTimer = setTimeout(() => {
     winPanelTimer = null;
     if (panel.style.display === 'flex') banner.style.display = 'none';
-  }, WIN_PANEL_DELAY_MS + WIN_PANEL_FADE_MS);
+  }, WIN_WORD_DELAY_MS + WIN_PANEL_DELAY_MS + WIN_PANEL_FADE_MS);
 }
 function hideWinPanel() {
+  if (winWordTimer) { clearTimeout(winWordTimer); winWordTimer = null; }
   if (winPanelTimer) { clearTimeout(winPanelTimer); winPanelTimer = null; }
   const panel = $('winPanel');
   panel.style.display = 'none';
@@ -1574,6 +1604,7 @@ function finishWin(finalScores) {
         (isTsumo ? ' ツモ' : ' ロン（放銃 ' + windName(w.target) + ' ' +
           seatName(w.target) + '）'),
       rows: yakuRows(info),
+      uraMarkers: info ? info.uraMarkers : [],
     };
   });
   const bannerText = pw.wins.length > 1

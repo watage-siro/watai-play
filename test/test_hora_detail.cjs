@@ -190,10 +190,29 @@ function onLiveEvent(e) {
 }
 
 // Replay the full log and compare each winner's concealed hand
-// (minus the winning tile) with the hora_detail tehai.
+// (minus the winning tile) with the hora_detail tehai. Also
+// checks the ura-dora indicators: present exactly on riichi
+// wins, one per revealed dora indicator (kan ura included), and
+// the uradora han equals what those indicators score on the
+// winner's full hand (nukied Norths stack on a West indicator).
+const DORA_NEXT = {};
+for (const suit of ['m', 'p', 's'])
+  for (let n = 1; n <= 9; n++)
+    DORA_NEXT[n + suit] = (n % 9 + 1) + suit;
+DORA_NEXT['1m'] = '9m'; DORA_NEXT['9m'] = '1m'; // sanma manzu cycle
+for (const [a, b] of [['E','S'],['S','W'],['W','N'],['N','E'],
+                      ['P','F'],['F','C'],['C','P']])
+  DORA_NEXT[a] = b;
+const baseName = (n) => n.replace(/r$/, '');
+
 function checkHandsAgainstFullLog() {
   const hands = [[], [], []];
+  const meldTiles = [[], [], []];
+  const nuki = [0, 0, 0];
+  const riichi = [false, false, false];
+  let doraMarkers = 0;
   const expected = [];
+  const uraChecks = [];
   const removeOne = (arr, name) => {
     const i = arr.indexOf(name);
     if (i >= 0) arr.splice(i, 1);
@@ -203,25 +222,40 @@ function checkHandsAgainstFullLog() {
     const e = JSON.parse(line);
     switch (e.type) {
       case 'start_kyoku':
-        for (let p = 0; p < 3; p++) hands[p] = e.tehai[p].slice();
+        for (let p = 0; p < 3; p++) {
+          hands[p] = e.tehai[p].slice();
+          meldTiles[p] = []; nuki[p] = 0; riichi[p] = false;
+        }
+        doraMarkers = 1;
         break;
+      case 'dora': doraMarkers++; break;
+      case 'reach_accepted': riichi[e.actor] = true; break;
       case 'tsumo': hands[e.actor].push(e.pai); break;
       case 'dahai': removeOne(hands[e.actor], e.pai); break;
       case 'pon':
       case 'daiminkan':
         for (const c of e.consumed) removeOne(hands[e.actor], c);
+        meldTiles[e.actor].push(e.pai, ...e.consumed);
         break;
       case 'ankan':
         for (const c of e.consumed) removeOne(hands[e.actor], c);
+        meldTiles[e.actor].push(...e.consumed);
         break;
       case 'kakan':
         removeOne(hands[e.actor], e.consumed[e.consumed.length - 1]);
+        meldTiles[e.actor].push(e.consumed[e.consumed.length - 1]);
         break;
-      case 'nukidora': removeOne(hands[e.actor], 'N'); break;
+      case 'nukidora': removeOne(hands[e.actor], 'N'); nuki[e.actor]++; break;
       case 'hora': {
         const h = hands[e.actor].slice();
         if (e.actor === e.target) removeOne(h, e.pai);
         expected.push(h.sort().join(' '));
+        const full = [...hands[e.actor], ...meldTiles[e.actor]];
+        if (e.actor !== e.target) full.push(e.pai);
+        uraChecks.push({
+          riichi: riichi[e.actor], doraMarkers,
+          full: full.map(baseName), nuki: nuki[e.actor],
+        });
         break;
       }
     }
@@ -234,6 +268,24 @@ function checkHandsAgainstFullLog() {
     const got = c.detail.tehai.slice().sort().join(' ');
     if (got !== expected[i])
       fail(`hora #${i + 1}: tehai mismatch\n    detail: ${got}\n    fulllog: ${expected[i]}`);
+    const u = uraChecks[i];
+    const markers = c.detail.ura_markers || [];
+    if (!u.riichi && markers.length)
+      fail(`hora #${i + 1}: ura_markers on a non-riichi win: ${markers}`);
+    if (u.riichi && markers.length !== u.doraMarkers)
+      fail(`hora #${i + 1}: ura_markers ${markers.length} != ` +
+           `revealed indicators ${u.doraMarkers}`);
+    if (u.riichi && !(c.detail.yakuman >= 1 && !c.detail.kazoe)) {
+      let want = 0;
+      for (const m of markers) {
+        const dora = DORA_NEXT[baseName(m)];
+        want += u.full.filter((t) => t === dora).length;
+        if (dora === 'N') want += u.nuki;
+      }
+      if ((c.detail.uradora || 0) !== want)
+        fail(`hora #${i + 1}: uradora ${c.detail.uradora} != ` +
+             `${want} from markers ${markers}`);
+    }
   });
 }
 
@@ -271,7 +323,9 @@ const poll = setInterval(() => {
     if (result.violations !== 0) fail('result.violations = ' + result.violations);
     if (result.fallbacks !== 0) fail('result.fallbacks = ' + result.fallbacks);
     if (horaCount === 0) fail('no hora events in the whole hanchan');
-    console.log(`hora events checked: ${horaCount}`);
+    const uraWins = detailChecks.filter(
+      (c) => (c.detail.ura_markers || []).length).length;
+    console.log(`hora events checked: ${horaCount} (riichi wins with ura markers: ${uraWins})`);
     console.log(failures.length ? `TEST FAILED (${failures.length})` : 'TEST PASSED');
     worker.terminate().then(() => process.exit(failures.length ? 1 : 0));
   }
