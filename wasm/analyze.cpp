@@ -48,6 +48,37 @@ struct Replay {
         }
     }
 
+    // Furiten snapshot for the replay display: per seat
+    // [river, temporary, riichi]. The pending discard (if any)
+    // is resolved hypothetically -- a seat that could legally
+    // ron it and did not (the next event is not that ron) is
+    // already furiten for display purposes, matching the
+    // engine's notePassFuriten at discard resolution. The
+    // hypothetical flags are restored afterwards so the replay
+    // itself continues from the unresolved state.
+    json furitenSnapshot(bool ronFollows) {
+        const auto savedTemp = temp, savedPerm = permanent;
+        if (pendingDiscard >= 0 && !ronFollows) {
+            const auto t = table.rivers[pendingDiscard].back();
+            pass(pendingDiscard, {DecisionWindow::DiscardResponse, t.type, t.red});
+        }
+        json seats = json::array();
+        for (int p = 0; p < 3; ++p) {
+            bool river = false;
+            const auto& hand = hands[p];
+            const int melds = static_cast<int>(table.melds[p].size());
+            if (static_cast<int>(hand.size()) == 13 - 3 * melds) {
+                const auto& counts = tracker.info().seats[p].discardCounts;
+                for (int t : shapeWaits(countsOf(hand), melds))
+                    if (counts[t] > 0) river = true;
+            }
+            seats.push_back({river, temp[p], permanent[p]});
+        }
+        temp = savedTemp;
+        permanent = savedPerm;
+        return seats;
+    }
+
     View view(int p) const {
         View v = table;
         for (int i = 0; i < 3; ++i) {
@@ -272,7 +303,7 @@ json ranked(const View& v, const json& trace) {
     return result;
 }
 
-json analyze(const char* log, int pos) {
+json analyze(const char* log, int pos, bool allowReference) {
     std::istringstream input(log ? log : "");
     std::vector<json> round;
     std::string line;
@@ -321,9 +352,14 @@ json analyze(const char* log, int pos) {
     json candidates = json::array();
     if (!out.str().empty()) candidates = ranked(v, json::parse(out.str()));
     std::string note;
-    if (candidates.empty() && bot.defenseCounters().bypassHighShanten) {
+    const bool bypass = bot.defenseCounters().bypassHighShanten;
+    bool reference = false;
+    if (candidates.empty() && bypass && allowReference) {
         // The bot itself used the heuristic here; rerun without the
-        // bypass purely as a labeled reference evaluation.
+        // bypass purely as a labeled reference evaluation. This is
+        // by far the most expensive path (seconds to tens of
+        // seconds per early-game position), so bulk analysis
+        // passes allowReference=false and skips it.
         std::ostringstream refOut;
         auto refProfile = profile;
         refProfile.bypassHighShanten = false;
@@ -332,8 +368,10 @@ json analyze(const char* log, int pos) {
         ref.onDraw(v);
         if (!refOut.str().empty())
             candidates = ranked(v, json::parse(refOut.str()));
-        if (!candidates.empty())
+        if (!candidates.empty()) {
+            reference = true;
             note = "高向聴バイパス（botはヒューリスティック選択。下は参考評価）";
+        }
     }
     if (candidates.empty()) {
         if (!v.hasDrawn) note = "ポン直後の打牌（ヒューリスティック）";
@@ -343,18 +381,86 @@ json analyze(const char* log, int pos) {
         else if (action.type == ActType::Ankan) note = "暗槓";
         else if (action.type == ActType::Kakan) note = "加槓";
         else if (v.riichi[p]) note = "立直後のツモ切り固定";
-        else if (bot.defenseCounters().bypassHighShanten) note = "高向聴バイパス（ヒューリスティック）";
+        else if (bypass && !allowReference)
+            note = "高向聴バイパス（botはヒューリスティック選択。参考評価は単独解析で）";
+        else if (bypass) note = "高向聴バイパス（ヒューリスティック）";
         else note = "評価失敗のため代替選択";
     }
     return {{"ok",true},{"seat",p},{"actual",actual},{"botAction",decision(v,action)},
-            {"candidates",candidates},{"note",note}};
+            {"candidates",candidates},{"note",note},
+            {"bypass",bypass},{"reference",reference}};
+}
+
+// Furiten state at every replay position of one kyoku, for the
+// wait-panel label. startPos indexes the kyoku's start_kyoku
+// event; states[k] is the state at replay position
+// startPos + 1 + k (that many events applied), stopping after
+// the kyoku's terminal event. One replay pass with the same
+// legality machinery as analysis, so temporary / riichi furiten
+// match the engine exactly (a passed tile only counts when ron
+// was actually legal, yaku included).
+json furitenStates(const char* log, int startPos) {
+    std::istringstream input(log ? log : "");
+    std::vector<json> events;
+    std::string line;
+    int index = 0;
+    while (std::getline(input, line)) {
+        if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+        auto e = json::parse(line);
+        if (index++ < startPos) continue;
+        events.push_back(std::move(e));
+        const auto type = events.back().at("type").get<std::string>();
+        if (events.size() > 1 &&
+            (type == "end_kyoku" || type == "end_game")) break;
+    }
+    if (events.empty() || events.front().at("type") != "start_kyoku")
+        throw std::invalid_argument("invalid kyoku start");
+    Replay replay(events.front());
+    json states = json::array();
+    for (size_t i = 0; i < events.size(); ++i) {
+        if (i > 0) {
+            const auto type = events[i].at("type").get<std::string>();
+            if (type == "hora" || type == "ryukyoku" ||
+                type == "end_kyoku" || type == "end_game") {
+                // Terminal event: resolve the pending discard the
+                // way apply() would, snapshot, and stop.
+                const bool ronFollows = type == "hora" &&
+                    replay.pendingDiscard >= 0 &&
+                    events[i].at("target") == replay.pendingDiscard;
+                states.push_back(replay.furitenSnapshot(ronFollows));
+                break;
+            }
+            replay.apply(events[i]);
+        }
+        const bool ronFollows = i + 1 < events.size() &&
+            events[i + 1].at("type") == "hora" &&
+            replay.pendingDiscard >= 0 &&
+            events[i + 1].at("target") == replay.pendingDiscard;
+        states.push_back(replay.furitenSnapshot(ronFollows));
+    }
+    // Pad to the collected event count (hora_scores / end_kyoku
+    // positions after the terminal snapshot) with the final state.
+    while (!states.empty() && states.size() < events.size())
+        states.push_back(states.back());
+    return {{"ok",true},{"start",startPos},{"states",states}};
 }
 } // namespace
 
-extern "C" const char* analyze_position(const char* logJsonl, int pos) {
+extern "C" const char* analyze_position(const char* logJsonl, int pos,
+                                        int allowReference) {
     static std::string result;
     try {
-        result = analyze(logJsonl, pos).dump();
+        result = analyze(logJsonl, pos, allowReference != 0).dump();
+    } catch (const std::exception& e) {
+        result = json{{"ok",false},{"error",e.what()}}.dump();
+    }
+    return result.c_str();
+}
+
+extern "C" const char* furiten_states(const char* logJsonl, int startPos) {
+    static std::string result;
+    try {
+        result = furitenStates(logJsonl, startPos).dump();
     } catch (const std::exception& e) {
         result = json{{"ok",false},{"error",e.what()}}.dump();
     }

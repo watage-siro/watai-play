@@ -173,11 +173,12 @@ async function checkWorkerMessages(failures) {
     failures.push('R05: Worker constructor failure must show a working reload button');
   }
   reloaded = false;
-  const starts = [], analyses = [];
+  const starts = [], analyses = [], furitens = [];
   sandbox.Worker = class {
     constructor() { worker = this; }
     postMessage(message) {
-      (message.type === 'analyze' ? analyses : starts).push(message);
+      (message.type === 'analyze' ? analyses
+        : message.type === 'furiten' ? furitens : starts).push(message);
     }
   };
   vm.runInContext('init()', sandbox);
@@ -266,6 +267,22 @@ async function checkWorkerMessages(failures) {
   assert(run('replay.pos === 2 && replay.open && !backs("handR") && !backs("handL")') &&
     byId.final.style.display === 'none' && !byId.replayBar.hidden && byId.prevEvent.disabled &&
     myWait().includes('P（0枚）') && byId.waits.children.length === 2, 'review starts open at first deal');
+  // Furiten states are fetched per kyoku from the worker; the
+  // wait row gains a 河フリテン chip when they land.
+  assert(furitens.length === 1 && furitens[0].start === 1 &&
+    furitens[0].log === log, 'furiten states requested for the kyoku');
+  const furitenChip = () => {
+    const row = byId.waits.children.find(t => t.children[0]?.textContent.includes('あなた'));
+    return row?.children[0].children[0]?.textContent || '';
+  };
+  assert(furitenChip() === '', 'no furiten chip before states land');
+  const fStates = Array.from({length: 16}, () =>
+    [[false,false,false],[false,false,false],[false,false,false]]);
+  fStates[0][me] = [true,false,false]; // pos 2: river furiten
+  receive({type:'furiten', req_id:furitens[0].req_id,
+    data:{ok:true, start:1, states:fStates}});
+  assert(furitenChip() === '河フリテン',
+    'river furiten chip in replay wait row, got ' + furitenChip());
   byId.center.click();
   assert(chip(right) === '+3200', 'replay center uses replay scores');
   assert(byId.analyzeBtn.disabled && byId.analysis.hidden, 'no decision at deal');
@@ -307,15 +324,15 @@ async function checkWorkerMessages(failures) {
     ({action:i===4?'reach':'dahai',pai,value:5-i,eligible:true}));
   reply(analyses[2], {ok:true,seat:right,botAction:{type:'dahai',pai:'1p'},
     actual:{type:'reach',pai:'C'}, candidates});
-  assert(['1位　打 1p　5.00　★ bot','2位','3位','5位　立直 C　1.00　● 実際']
+  assert(['1位　打 1p　5.00（21%）　★ bot','2位','3位','5位　立直 C　1.00（19%）　● 実際']
     .every(x=>analysis.textContent.includes(x)) && !analysis.textContent.includes('4位'),
-    'top three and actual outside top three');
+    'top three and actual outside top three, with softmax %');
   forward();
   assert(!analyzeBtn.disabled && analysis.hidden, 'discard decision enabled');
   analyzeBtn.click();
   reply(analyses[3], {ok:true,seat:right,botAction:{type:'dahai',pai:'1p'},
     actual:{type:'dahai',pai:'2p'},candidates});
-  assert(analysis.textContent.includes('2位　打 2p　4.00　● 実際') &&
+  assert(analysis.textContent.includes('2位　打 2p　4.00（20%）　● 実際') &&
     !analysis.textContent.includes('5位'), 'actual in top three');
   forward();
   assert(byId.status.textContent.includes('ツモ切り') && byId.callBanner.style.display === 'none' &&
@@ -383,6 +400,79 @@ async function checkWorkerMessages(failures) {
   press(byId.nextEvent, 'pointerup');
   await sleep(160);
   assert(run('replay.pos') === heldPos, 'release stops the repeat');
+  // % labels over my hand at my own decision (pos 12, dahai C):
+  // softmax T=50 over C=150 / P=50 / reach P=0 / E=-50 gives
+  // C 83% (best + actual, orange), P 15% (dahai+reach summed),
+  // E 2%. The ineligible F=200 must not enter the softmax.
+  byId.prevDecision.click();
+  assert(run('replay.pos === 12'), 'back to my decision for % labels');
+  const pctLabels = () => {
+    const out = [];
+    const walk = (el) => {
+      if (el._classes?.has('pct-label')) out.push(el);
+      for (const c of el.children || []) walk(c);
+    };
+    walk(byId.hand0);
+    return out;
+  };
+  analyzeBtn.click();
+  const myReq = analyses[analyses.length - 1];
+  assert(myReq.index === 12 && myReq.ref === true, 'single analysis allows reference');
+  reply(myReq, {ok:true, seat:me, botAction:{type:'dahai',pai:'C'},
+    actual:{type:'dahai',pai:'C'}, candidates:[
+      {action:'dahai',pai:'C',value:150,eligible:true},
+      {action:'dahai',pai:'P',value:50,eligible:true},
+      {action:'reach',pai:'P',value:0,eligible:true},
+      {action:'dahai',pai:'E',value:-50,eligible:true},
+      {action:'dahai',pai:'F',value:200,eligible:false}]});
+  const labs = pctLabels();
+  assert(labs.length === 3 &&
+    labs.some(l => l.textContent === '★打牌 83' && l.classList.contains('actual')) &&
+    labs.some(l => l.textContent === '打牌 15' && !l.classList.contains('actual')) &&
+    labs.some(l => l.textContent === '打牌 2'),
+    '% labels over hand tiles, got ' + labs.map(l => l.textContent).join(','));
+  // Stepping away clears the labels; stepping back shows the
+  // cached analysis at once. (seek directly: the step buttons
+  // are still inside their long-press click-suppression window.)
+  run('seek(13)');
+  assert(pctLabels().length === 0 && analysis.hidden, 'labels clear on step');
+  run('seek(12)');
+  assert(pctLabels().length === 3 && !analysis.hidden,
+    'cached analysis reshown on return');
+  // Bulk analysis: own decisions only (here just pos 12), no
+  // reference evaluation, progress, EV-loss list, jump on tap.
+  run('replay.cache.clear()');
+  byId.bulkBtn.click();
+  const bulkReq = analyses[analyses.length - 1];
+  assert(bulkReq.index === 12 && bulkReq.ref === false &&
+    byId.bulkBtn.textContent === 'キャンセル' &&
+    byId.bulkStatus.textContent.includes('一括解析中… 0/1') &&
+    analyzeBtn.disabled, 'bulk starts with progress, reference skipped');
+  reply(bulkReq, {ok:true, seat:me, botAction:{type:'dahai',pai:'P'},
+    actual:{type:'dahai',pai:'C'}, candidates:[
+      {action:'dahai',pai:'P',value:350,eligible:true},
+      {action:'dahai',pai:'C',value:100,eligible:true}]});
+  assert(byId.bulkBtn.textContent === '一括解析' &&
+    byId.bulkStatus.textContent.includes('一括解析完了') &&
+    byId.bulkStatus.textContent.includes('損失計算 1件') &&
+    byId.bulkResults.children.length === 1 &&
+    byId.bulkResults.children[0].innerHTML.includes('損失 250.00pt'),
+    'bulk loss list, got ' + byId.bulkStatus.textContent);
+  run('seek(13)');
+  byId.bulkResults.children[0].click();
+  assert(run('replay.pos === 12') && pctLabels().length >= 1,
+    'loss row jumps to the decision with labels');
+  // Cancel keeps partial results and ignores the late reply.
+  run('replay.cache.clear()');
+  byId.bulkBtn.click();
+  const cancelReq = analyses[analyses.length - 1];
+  byId.bulkBtn.click();
+  assert(byId.bulkStatus.textContent.includes('キャンセル') &&
+    byId.bulkStatus.textContent.includes('未解析 1件'),
+    'bulk cancel reports partial state');
+  reply(cancelReq, {ok:true, seat:me, botAction:{type:'dahai',pai:'C'},
+    actual:{type:'dahai',pai:'C'}, candidates:[]});
+  assert(run('replay.cache.size === 0'), 'late bulk reply after cancel ignored');
   event(oldGame, { type: 'result', violations: 0, fallbacks: 0 });
   drain();
   assert(run('!!replay && !!replay.live.result'), 'late result belongs to live game');
@@ -460,7 +550,7 @@ async function checkWorkerMessages(failures) {
   onMessage({data:first});
   await Promise.resolve();
   assert(JSON.stringify(call) === JSON.stringify(
-    ['analyze_position','string',['string','number'],[log,3]]) &&
+    ['analyze_position','string',['string','number','number'],[log,3,1]]) &&
     response.type === 'analysis' && response.req_id === first.req_id &&
     response.data.seat === right, 'worker analysis protocol');
 
@@ -1162,6 +1252,67 @@ for (const armed of [false,true]) {
   assert(!$id('waits').children.length, 'K: deselect clears waits');
 }
 currentReq = null; riichiArmed = false;
+
+/* ---- K2: furiten display (live) and softmax % ---- */
+const furitenChipK = () => {
+  const row = $id('waits').children[0];
+  return row?.children[0].children[0]?.textContent || '';
+};
+// Discarding the wait tile itself: tenpai row stays up without
+// a selection and reads river furiten.
+startKyoku(ready13);
+onEvent({type:'tsumo',actor:0,pai:'P'});
+onEvent({type:'dahai',actor:0,pai:'P',tsumogiri:true});
+assert($id('waits').children.length === 1 && furitenChipK() === '河フリテン',
+  'K2: live tenpai row with river furiten, got ' + furitenChipK());
+// Passing a ron chance sets temporary furiten; my next live
+// draw clears it.
+onRequest({kind:'discard_response', options:{ron:true, pass:true},
+  context:{discarder:1, pai:'P'}});
+$id('actions').children.find(b => b.textContent === 'パス').click();
+assert(S.myTempFuriten && furitenChipK() === '河・同巡フリテン',
+  'K2: passed ron sets temporary furiten, got ' + furitenChipK());
+currentReq = null;
+onEvent({type:'tsumo',actor:0,pai:'1p'});
+assert(!S.myTempFuriten, 'K2: live draw clears temporary furiten');
+onEvent({type:'dahai',actor:0,pai:'1p',tsumogiri:true});
+// Passing under riichi is permanent riichi furiten.
+S.riichi[0] = true;
+onRequest({kind:'discard_response', options:{ron:true, pass:true},
+  context:{discarder:1, pai:'P'}});
+$id('actions').children.find(b => b.textContent === 'パス').click();
+assert(S.myRiichiFuriten && furitenChipK() === '河・立直フリテン',
+  'K2: passed ron under riichi sets riichi furiten, got ' + furitenChipK());
+currentReq = null; S.riichi[0] = false;
+// Selecting the wait tile as the discard already reads as
+// river furiten (prospective hand).
+startKyoku(ready13);
+onEvent({type:'tsumo',actor:0,pai:'P'});
+onRequest({kind:'draw', options:{discards:[{pai:'P',riichi:true},{pai:'E'}]}});
+const handP = $id('hand0').children.findIndex(t =>
+  t.children[0]?.alt === 'P' && !t.classList.contains('drawn'));
+$id('hand0').children[handP].click();
+assert(furitenChipK() === '河フリテン',
+  'K2: selecting the wait tile shows prospective river furiten');
+clearSelection(); currentReq = null;
+// Softmax: probabilities sum to 1, follow value order, and
+// ineligible candidates are excluded.
+const pctK = candidatePercents([
+  {action:'dahai',pai:'1p',value:150,eligible:true},
+  {action:'dahai',pai:'2p',value:50,eligible:true},
+  {action:'reach',pai:'2p',value:0,eligible:true},
+  {action:'dahai',pai:'3p',value:999,eligible:false}]);
+const sumK = [...pctK.values()].reduce((a,b) => a+b, 0);
+assert(Math.abs(sumK - 1) < 1e-9 && pctK.get(0) > pctK.get(1) &&
+  pctK.get(1) > pctK.get(2) && !pctK.has(3),
+  'K2: softmax sums to 1, monotonic, ineligible excluded');
+const tilesK = tilePercents({actual:{type:'dahai',pai:'2p'}, candidates:[
+  {action:'dahai',pai:'1p',value:150,eligible:true},
+  {action:'dahai',pai:'2p',value:50,eligible:true},
+  {action:'reach',pai:'2p',value:0,eligible:true}]});
+assert(Math.abs(tilesK.get('2p').pct - (pctK.get(1) + pctK.get(2))) < 1e-9 &&
+  tilesK.get('2p').actual && tilesK.get('1p').best,
+  'K2: dahai+reach aggregated per tile, actual/best marked');
 
 /* ---- L: karakiri (空切り) is tedashi, drawn instance is tsumogiri ---- */
 S = freshKyoku(); S.me = 0;

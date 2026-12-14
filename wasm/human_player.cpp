@@ -148,6 +148,13 @@ json viewJson(const View& v) {
     j["rivers"] = rivers;
     j["nuki"] = v.nuki;
     j["riichi"] = v.riichi;
+    // Own furiten flags for the wait-panel label. The UI tracks
+    // these between requests (a passed ron chance sets them, a
+    // live draw clears the temporary one) and resyncs from this
+    // snapshot at every request. River furiten is derivable in
+    // the UI from its own discard history, so it is not sent.
+    j["furiten_temp"] = v.selfTempFuriten;
+    j["furiten_riichi"] = v.selfRiichiFuriten;
     json ind = json::array();
     for (int t : v.doraIndicators) ind.push_back(tileName(t));
     j["dora_indicators"] = ind;

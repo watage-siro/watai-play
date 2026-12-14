@@ -377,6 +377,43 @@
   .wait-seat {
     color: #fbd38d; font-size: 2.8cqw; font-weight: 700; white-space: nowrap;
   }
+  /* Furiten label inside the wait row's seat caption:
+     河 / 同巡 / 立直フリテン, red so it cannot be missed. */
+  .furiten-chip {
+    display: inline-block; margin-left: .8cqw; background: #c53030;
+    color: #fff; font-size: 2.4cqw; font-weight: 700; line-height: 1.3;
+    border-radius: .7cqw; padding: .1cqw 1cqw; vertical-align: middle;
+  }
+  /* Analysis % labels over hand tiles (Majsoul review style):
+     blue 「打牌 87」 over each candidate tile, orange for the
+     tile actually played. The label floats above the tile in a
+     relative wrap (the tile itself clips its contents). */
+  .tilewrap { position: relative; flex: none; display: flex; }
+  .pct-label {
+    position: absolute; left: 50%; bottom: calc(100% + .5cqw);
+    transform: translateX(-50%); z-index: 16; pointer-events: none;
+    background: #2456c8; color: #fff; font-size: 2.5cqw; font-weight: 700;
+    line-height: 1.3; border-radius: .7cqw; padding: .15cqw .8cqw;
+    white-space: nowrap;
+  }
+  .pct-label.actual { background: #dd6b20; }
+  /* Side-seat labels sit toward the table centre from the tile,
+     text kept horizontal (the tile itself is rotated). */
+  .sidewrap .pct-label { bottom: auto; top: 50%; transform: translateY(-50%); }
+  .hand.right .pct-label { left: auto; right: calc(100% + .5cqw); }
+  .hand.left .pct-label { left: calc(100% + .5cqw); }
+  /* Bulk analysis: progress line + EV-loss ranking list. */
+  #bulkStatus { width: min(96vmin, 720px); font-size: 14px; color: #a0aec0; }
+  #bulkStatus:empty { display: none; }
+  #bulkResults {
+    width: min(96vmin, 720px); display: flex; flex-direction: column; gap: 4px;
+  }
+  #bulkResults:empty { display: none; }
+  #bulkResults button {
+    background: #1e293b; color: #e8ecf1; text-align: left;
+    font-size: 14px; padding: 8px 12px; font-variant-numeric: tabular-nums;
+  }
+  #bulkResults button .loss { color: #fc8181; font-weight: 700; }
   .wait-item { display: flex; flex-direction: column; align-items: center; gap: .35cqw; }
   .wait-count {
     background: #2456c8; color: #fff; font-size: 2.3cqw; line-height: 1.25;
@@ -442,11 +479,14 @@
   <button id="nextDecision" aria-label="次の自分の選択">&gt;&gt;</button>
   <button id="nextRound">次局</button>
   <button id="analyzeBtn" disabled>解析</button>
+  <button id="bulkBtn">一括解析</button>
   <button id="exitReplay" class="sub">終了</button>
   <span id="position"></span>
   <button id="handToggle"></button>
 </div>
+<div id="bulkStatus" aria-live="polite"></div>
 <div id="analysis" aria-live="polite" hidden></div>
+<div id="bulkResults"></div>
 <div id="actions"></div>
 
 <script>
@@ -545,18 +585,63 @@ function remainingTiles() {
   }
   return left;
 }
+// Furiten kinds for a tenpai seat, as a label like 河・立直フリテン
+// ('' when not furiten). River furiten is computed here from the
+// full discard history (claimed discards included); extraDiscard
+// is the tile about to be discarded on a live selection, so
+// discarding a wait tile already reads as river furiten.
+// Temporary / riichi furiten: live play tracks my own flags in
+// JS (see freshKyoku); replay reads the WASM-computed states for
+// the kyoku (exact engine legality, yaku included), falling back
+// to river-only until they arrive.
+function furitenLabel(p, waits, extraDiscard) {
+  const kinds = [];
+  const hist = new Set(S.discardHistory[p].map(n => n.replace(/r$/, '')));
+  if (extraDiscard) hist.add(extraDiscard.replace(/r$/, ''));
+  let temp = false, riichi = false, river = waits.some(w => hist.has(w));
+  if (replay) {
+    const st = replayFuritenState(p);
+    if (st) { river = river || st[0]; temp = st[1]; riichi = st[2]; }
+  } else if (p === S.me) {
+    temp = S.myTempFuriten;
+    riichi = S.myRiichiFuriten;
+  }
+  if (river) kinds.push('河');
+  if (temp) kinds.push('同巡');
+  if (riichi) kinds.push('立直');
+  return kinds.length ? kinds.join('・') + 'フリテン' : '';
+}
+// The WASM furiten state [river, temp, riichi] for seat p at the
+// current replay position, or null while it is still loading.
+function replayFuritenState(p) {
+  if (!replay || !replay.furiten) return null;
+  const states = replay.furiten.get(replay.kyokuStart);
+  if (!states) return null;
+  const st = states[replay.pos - replay.kyokuStart - 1];
+  return st ? st[p] : null;
+}
+
 function renderWaits() {
   const box = $('waits');
   box.innerHTML = '';
-  if (!replay && selIdx < 0) return;
   const left = remainingTiles();
   for (const p of [0,1,2]) {
-    let hand;
+    let hand, extraDiscard = null;
     if (p === S.me) {
       hand = sortHand(S.myHand);
-      if (!replay) {
+      if (!replay && selIdx >= 0) {
+        // Prospective tenpai after the selected discard.
         if (S.myDrawn) hand.push(S.myDrawn);
+        extraDiscard = hand[selIdx];
         hand.splice(selIdx, 1);
+      } else if (!replay && (S.myDrawn || S.reveal[S.me] || S.over ||
+                 (S.drawTenpai && !S.drawTenpai[S.me]))) {
+        // Live play without a selection: the wait row (with its
+        // furiten label) shows whenever my 13-tile hand is
+        // tenpai -- opponents' turns, response windows and after
+        // riichi included -- but not while I hold the drawn tile
+        // (14 tiles, no waits yet) or once hands are revealed.
+        continue;
       }
     } else {
       if (!replay) continue;
@@ -572,6 +657,13 @@ function renderWaits() {
     const cap = document.createElement('span');
     cap.className = 'wait-seat';
     cap.textContent = seatName(p) + 'の待ち';
+    const furiten = furitenLabel(p, waits, extraDiscard);
+    if (furiten) {
+      const chip = document.createElement('span');
+      chip.className = 'furiten-chip';
+      chip.textContent = furiten;
+      cap.appendChild(chip);
+    }
     row.appendChild(cap);
     for (const n of waits) {
       const item = document.createElement('div');
@@ -676,6 +768,15 @@ function freshKyoku() {
     bakaze: 'E', kyoku: 1, dora: [], remaining: 55,
     myHand: [], myDrawn: null, counts: [13, 13, 13],
     melds: [[], [], []], rivers: [[], [], []], nuki: [0, 0, 0],
+    // Full discard history per seat, claimed discards included
+    // (rivers lose them to melds): river-furiten checks need it.
+    discardHistory: [[], [], []],
+    // Own temporary / riichi furiten, tracked live in JS (the
+    // worker is blocked in the game loop, so no WASM call can
+    // answer mid-game): set when a ron chance is passed, the
+    // temporary one cleared by my next live draw, resynced from
+    // each decision request's view snapshot.
+    myTempFuriten: false, myRiichiFuriten: false,
     riichi: [false, false, false], pendingReach: -1, lastRiver: null,
     drawTenpai: null, pendingWin: null, winInfo: {}, reveal: {}, revealPai: {},
     turn: -1, discardAnim: null, drawnOut: [false, false, false],
@@ -927,7 +1028,11 @@ function enterReplay() {
         e.type === 'pon' || e.type === 'daiminkan' || e.type === 'hora'))
       decisions.push(i);
   });
-  replay = { live: S, hands: oppHands, events, starts, decisions, open: true };
+  replay = { live: S, hands: oppHands, events, starts, decisions, open: true,
+             cache: new Map(), shownPos: -1, furiten: new Map(),
+             furitenPending: new Set(), bulk: null };
+  $('bulkResults').innerHTML = '';
+  $('bulkStatus').textContent = '';
   hideFinal();
   hideCallBanner();
   $('replayBar').hidden = false;
@@ -936,11 +1041,14 @@ function enterReplay() {
 }
 function leaveReplay() {
   if (!replay) return;
+  cancelBulk();
   S = replay.live;
   oppHands = replay.hands;
   replay = null;
   resetAnalysis();
   $('replayBar').hidden = true;
+  $('bulkResults').innerHTML = '';
+  $('bulkStatus').textContent = '';
   document.body.classList.remove('review');
   hideBanner();
 }
@@ -952,26 +1060,102 @@ function isDecision(e) {
 function resetAnalysis() {
   $('analysis').hidden = true;
   $('analysis').textContent = '';
-  if (replay) replay.pending = null;
-  $('analyzeBtn').disabled = !replay || !isDecision(replay.events[replay.pos]);
+  if (replay) { replay.pending = null; replay.shownPos = -1; }
+  $('analyzeBtn').disabled = !replay || !!replay.bulk ||
+    !isDecision(replay.events[replay.pos]);
+}
+// EV -> choice probability for the % labels, Majsoul-review
+// style. Softmax over the eligible candidates (dahai and reach
+// rows as separate actions), p ∝ exp(V / T). V is the defense
+// trace value (attack EV minus deal-in loss, in points).
+// Measured on the seed-42 test hanchan, best-vs-second gaps
+// run 1.5-47.5 points in quiet (reference-evaluated) positions
+// and 170-344 under riichi pressure. T = 50 points sits
+// between those regimes: a 10-point gap reads 55/45, 50 reads
+// 73/27, 150 reads 95/5, so quiet positions stay visibly split
+// (top candidate roughly 25-40%) while a clear best move lands
+// in the 80-90%+ range the screenshot shows. (The bot itself
+// is a deterministic argmax; this is a display softening, not
+// a policy the bot samples from.)
+const SOFTMAX_TEMPERATURE_PT = 50;
+function candidatePercents(candidates) {
+  const rows = candidates.map((c, i) => ({ c, i })).filter(x => x.c.eligible);
+  const pct = new Map(); // candidate index -> probability
+  if (!rows.length) return pct;
+  const best = Math.max(...rows.map(x => x.c.value));
+  let sum = 0;
+  for (const x of rows) {
+    const w = Math.exp((x.c.value - best) / SOFTMAX_TEMPERATURE_PT);
+    pct.set(x.i, w);
+    sum += w;
+  }
+  for (const [i, w] of pct) pct.set(i, w / sum);
+  return pct;
+}
+// Per-tile % labels aggregated from the candidate rows: a tile's
+// dahai and reach probabilities add up into one label (the
+// prefix follows the larger share). Keyed by base tile name.
+function tilePercents(data) {
+  const base = pai => (pai || '').replace(/r$/, '');
+  const pct = candidatePercents(data.candidates);
+  const tiles = new Map();
+  data.candidates.forEach((c, i) => {
+    if (!pct.has(i)) return;
+    const key = base(c.pai);
+    const t = tiles.get(key) ||
+      { pai: c.pai, pct: 0, dahai: 0, reach: 0, best: false, actual: false };
+    t.pct += pct.get(i);
+    t[c.action === 'reach' ? 'reach' : 'dahai'] += pct.get(i);
+    if (i === 0) t.best = true;
+    tiles.set(key, t);
+  });
+  const actualKey = base(data.actual.pai);
+  if (['dahai', 'reach'].includes(data.actual.type)) {
+    const t = tiles.get(actualKey) ||
+      { pai: data.actual.pai, pct: null, dahai: 0, reach: 0, best: false };
+    t.actual = true;
+    tiles.set(actualKey, t);
+  }
+  return tiles;
 }
 function requestAnalysis() {
   if (!replay || $('analyzeBtn').disabled) return;
+  const cached = replay.cache.get(replay.pos);
+  // A bulk result that skipped the reference evaluation is
+  // upgraded by an explicit single analysis; anything else
+  // cached is shown as-is.
+  if (cached && !(cached.bypass && !cached.reference && !cached.candidates.length)) {
+    showAnalysisData(replay.pos, cached);
+    return;
+  }
   replay.pending = ++analysisId;
   $('analyzeBtn').disabled = true;
   $('analysis').hidden = false;
   $('analysis').textContent = '計算中…';
-  worker.postMessage({type:'analyze', req_id:replay.pending, log:replay.live.fullLog, index:replay.pos});
+  worker.postMessage({type:'analyze', req_id:replay.pending,
+    log:replay.live.fullLog, index:replay.pos, ref:true});
 }
 function showAnalysis({req_id, data}) {
+  if (replay?.bulk && replay.bulk.pendingReq === req_id) {
+    bulkStep(data);
+    return;
+  }
   if (!replay?.pending || replay.pending !== req_id) return;
   replay.pending = null;
   $('analyzeBtn').disabled = false;
+  if (data.ok) replay.cache.set(replay.pos, data);
+  showAnalysisData(replay.pos, data);
+}
+function showAnalysisData(pos, data) {
   const panel = $('analysis');
+  panel.hidden = false;
   if (!data.ok) {
+    replay.shownPos = -1;
     panel.textContent = '解析できませんでした　' + data.error;
+    render();
     return;
   }
+  replay.shownPos = pos;
   const {seat, candidates, actual, botAction, note} = data;
   const names = {dahai:'打', reach:'立直', nukidora:'北抜き', ankan:'暗槓',
     kakan:'加槓', hora:'ツモ和了', kyushu:'九種九牌'};
@@ -979,11 +1163,13 @@ function showAnalysis({req_id, data}) {
   const base = pai => (pai || '').replace(/r$/, '');
   const rank = a => candidates.findIndex(c => c.action === a.type && base(c.pai) === base(a.pai));
   const bot = rank(botAction), played = rank(actual);
-  const lines = [roundName() + '　' + replay.pos + '/' + replay.events.length + '　' + seatName(seat)];
+  const pct = candidatePercents(candidates);
+  const lines = [roundName() + '　' + pos + '/' + replay.events.length + '　' + seatName(seat)];
   if (note) lines.push(note);
   candidates.forEach((c, i) => {
     if (i >= 3 && i !== played && i !== bot) return;
     lines.push((i+1) + '位　' + label(c.action, c.pai) + '　' + c.value.toFixed(2) +
+      (pct.has(i) ? '（' + Math.round(pct.get(i) * 100) + '%）' : '') +
       (c.eligible === false ? '（選択対象外）' : '') +
       (c.qualified === false ? '（ダマ優位）' : '') +
       (i === bot ? '　★ bot' : '') + (i === played ? '　● 実際' : ''));
@@ -991,6 +1177,145 @@ function showAnalysis({req_id, data}) {
   if (bot < 0) lines.push('★ bot　' + label(botAction.type, botAction.pai));
   if (played < 0) lines.push('● 実際　' + label(actual.type, actual.pai));
   panel.textContent = lines.join('\n');
+  render(); // paint the % labels over the hand
+}
+
+/* ---- bulk analysis (own decision points) ---- */
+// Sequentially analyzes every own draw decision, caching each
+// result so stepping to a decision shows its % labels at once.
+// The high-shanten reference evaluation is skipped here (it
+// costs seconds to tens of seconds per early position); those
+// points are counted and can still be reference-analyzed one
+// by one. Progress is shown, cancellation keeps partial
+// results, and the EV-loss ranking jumps to each decision.
+function bulkTargets() {
+  const targets = [];
+  let responses = 0;
+  for (const pos of replay.decisions) {
+    const e = replay.events[pos];
+    if (!isDecision(e)) { responses++; continue; }
+    // The declaration discard right after my reach is the same
+    // decision as the reach itself.
+    if (e.type === 'dahai' && replay.events[pos - 1]?.type === 'reach' &&
+        replay.events[pos - 1].actor === S.me) continue;
+    targets.push(pos);
+  }
+  return { targets, responses };
+}
+function startBulk() {
+  if (!replay || replay.bulk) return;
+  const { targets, responses } = bulkTargets();
+  const queue = targets.filter(pos => !replay.cache.has(pos));
+  replay.bulk = {
+    queue, total: targets.length, responses,
+    done: targets.length - queue.length,
+    pendingReq: null, cancelled: false,
+  };
+  $('bulkBtn').textContent = 'キャンセル';
+  $('analyzeBtn').disabled = true;
+  bulkNext();
+}
+function cancelBulk() {
+  if (!replay?.bulk) return;
+  replay.bulk.cancelled = true;
+  finishBulk();
+}
+function bulkNext() {
+  const bulk = replay.bulk;
+  if (!bulk) return;
+  if (bulk.cancelled || !bulk.queue.length) { finishBulk(); return; }
+  const pos = bulk.queue[0];
+  bulk.pendingReq = ++analysisId;
+  $('bulkStatus').textContent =
+    '一括解析中… ' + bulk.done + '/' + bulk.total +
+    '（参考評価はスキップ。キャンセル可）';
+  worker.postMessage({type:'analyze', req_id:bulk.pendingReq,
+    log:replay.live.fullLog, index:pos, ref:false});
+}
+function bulkStep(data) {
+  const bulk = replay.bulk;
+  if (!bulk) return;
+  const pos = bulk.queue.shift();
+  bulk.pendingReq = null;
+  if (data.ok) replay.cache.set(pos, data);
+  bulk.done++;
+  if (bulk.cancelled) { finishBulk(); return; }
+  bulkNext();
+}
+function finishBulk() {
+  const bulk = replay.bulk;
+  if (!bulk) return;
+  replay.bulk = null;
+  $('bulkBtn').textContent = '一括解析';
+  $('analyzeBtn').disabled = !isDecision(replay.events[replay.pos]);
+  showBulkResults(bulk);
+}
+// EV loss of the actually played move vs the best eligible
+// candidate, from a cached analysis; null when not computable.
+function analysisLoss(data) {
+  if (!data?.ok || !data.candidates.length) return null;
+  const base = pai => (pai || '').replace(/r$/, '');
+  const played = data.candidates.findIndex(c =>
+    c.action === data.actual.type && base(c.pai) === base(data.actual.pai));
+  if (played < 0) return null;
+  return { loss: data.candidates[0].value - data.candidates[played].value,
+           best: data.candidates[0], played: data.candidates[played] };
+}
+function decisionLabel(pos) {
+  // 局名 + 巡目 (own discard ordinal within the kyoku).
+  let start = 0, round = '';
+  for (let i = 0; i <= pos; i++) {
+    const e = replay.events[i];
+    if (e.type === 'start_kyoku') {
+      start = i;
+      round = { E: '東', S: '南', W: '西' }[e.bakaze] + e.kyoku + '局';
+    }
+  }
+  let junme = 1;
+  for (let i = start; i < pos; i++)
+    if (replay.events[i].type === 'dahai' && replay.events[i].actor === S.me)
+      junme++;
+  return round + ' ' + junme + '巡目';
+}
+function showBulkResults(bulk) {
+  const { targets } = bulkTargets();
+  const rows = [];
+  let bypassSkipped = 0, noCandidates = 0, notComputable = 0, pending = 0;
+  for (const pos of targets) {
+    const data = replay.cache.get(pos);
+    if (!data) { pending++; continue; }
+    const r = analysisLoss(data);
+    if (r) rows.push({ pos, ...r, reference: data.reference });
+    else if (data.bypass && !data.reference) bypassSkipped++;
+    else if (!data.candidates.length) noCandidates++;
+    else notComputable++;
+  }
+  rows.sort((a, b) => b.loss - a.loss);
+  const names = {dahai:'打', reach:'立直'};
+  const label = c => names[c.action] + ' ' + c.pai;
+  $('bulkStatus').textContent =
+    '一括解析' + (bulk.cancelled ? '（キャンセル）' : '完了') +
+    '：対象 ' + targets.length + '件、損失計算 ' + rows.length + '件' +
+    '、高向聴参考評価スキップ ' + bypassSkipped + '件' +
+    '、評価なし（北抜き・槓・ツモ等） ' + noCandidates + '件' +
+    (notComputable ? '、損失計算不可 ' + notComputable + '件' : '') +
+    '、応答判断除外 ' + bulk.responses + '件' +
+    (pending ? '、未解析 ' + pending + '件' : '');
+  const box = $('bulkResults');
+  box.innerHTML = '';
+  for (const row of rows.slice(0, 30)) {
+    const b = document.createElement('button');
+    b.innerHTML = decisionLabel(row.pos) + '　' + label(row.played) +
+      '（最善 ' + label(row.best) + '）　<span class="loss">損失 ' +
+      row.loss.toFixed(2) + 'pt</span>' + (row.reference ? '（参考評価）' : '');
+    b.addEventListener('click', () => seek(row.pos));
+    box.appendChild(b);
+  }
+  if (rows.length > 30) {
+    const more = document.createElement('div');
+    more.textContent = '…他 ' + (rows.length - 30) + '件（損失の小さい順に省略）';
+    box.appendChild(more);
+  }
 }
 // Step buttons repeat while held: one step on press, then after
 // a 1s hold a fast repeat until release (the lag keeps a
@@ -1037,6 +1362,10 @@ function bindRepeat(id, fn) {
 }
 function bindReplay() {
   $('analyzeBtn').addEventListener('click', requestAnalysis);
+  $('bulkBtn').addEventListener('click', () => {
+    if (replay?.bulk) cancelBulk();
+    else startBulk();
+  });
   $('replayBtn').addEventListener('click', enterReplay);
   bindRepeat('prevEvent', () => seek(replay.pos - 1));
   bindRepeat('nextEvent', () => seek(replay.pos + 1));
@@ -1106,6 +1435,8 @@ function seek(pos) {
   r.next = r.starts.find(i => i > pos);
   // start_kyoku is a complete checkpoint, including scores and sticks.
   const start = r.starts.includes(pos) ? pos : r.prev;
+  r.kyokuStart = start - 1;
+  requestFuriten(r.kyokuStart);
   S = { me: r.live.me };
   hideBanner();
   for (let i = start - 1; i < pos; i++) {
@@ -1127,6 +1458,29 @@ function seek(pos) {
   $('nextDecision').disabled = r.nextDecision === undefined;
   paintToggle($('handToggle'), '相手の手牌表示', r.open);
   setStatus(roundName() + ' ' + location + ': ' + describeEvent(r.events[pos - 1]));
+  // A cached analysis (single or bulk) shows at once, % labels
+  // included; otherwise the panel stays hidden until 解析.
+  const cached = r.cache.get(pos);
+  if (cached) showAnalysisData(pos, cached);
+}
+// Ask the worker for the kyoku's furiten states once; the wait
+// rows re-render when they land (river furiten shows meanwhile).
+function requestFuriten(kyokuStart) {
+  if (!replay || replay.furiten.has(kyokuStart) ||
+      replay.furitenPending.has(kyokuStart)) return;
+  replay.furitenPending.add(kyokuStart);
+  worker.postMessage({type:'furiten', req_id:kyokuStart,
+    log:replay.live.fullLog, start:kyokuStart});
+}
+function showFuriten({req_id, data}) {
+  if (!replay) return;
+  replay.furitenPending.delete(req_id);
+  if (!data.ok) return;
+  replay.furiten.set(data.start, data.states);
+  if (replay.kyokuStart === data.start) {
+    harvestImgs($('waits'));
+    renderWaits();
+  }
 }
 function replayWin(e) {
   const tsumo = e.actor === e.target;
@@ -1185,6 +1539,10 @@ function applyEvent(e) {
     case 'tsumo': {
       S.remaining--;
       S.turn = e.actor;
+      // A live draw clears temporary furiten; a rinshan draw
+      // (after my kan / nuki) does not -- engine semantics.
+      if (e.actor === S.me && e.actor !== S.rinshanActor)
+        S.myTempFuriten = false;
       if (e.actor === S.me) S.myDrawn = e.pai;
       else { S.counts[e.actor]++; S.drawnOut[e.actor] = true; }
       // Bot pacing: hold the drawn tile on screen briefly before
@@ -1242,6 +1600,7 @@ function applyEvent(e) {
           setStatus(seatName(e.actor) + ' が立直しました');
       }
       S.rivers[e.actor].push({ pai: e.pai, tsumogiri: !!e.tsumogiri, riichi: isDecl });
+      S.discardHistory[e.actor].push(e.pai);
       S.lastRiver = { seat: e.actor, idx: S.rivers[e.actor].length - 1 };
       if (pendingFlight) pendingFlight.idx = S.lastRiver.idx;
       else if (!replay) S.discardAnim = { seat: e.actor, idx: S.lastRiver.idx, applied: false };
@@ -1777,6 +2136,46 @@ function renderPonds() {
   }
 }
 
+// % labels for the analysis currently shown in replay, or null.
+// Only tiles rounding to at least 1%, the bot's best, and the
+// actually played tile get a label.
+function analysisLabels() {
+  if (!replay || replay.shownPos !== replay.pos) return null;
+  const data = replay.cache.get(replay.pos);
+  if (!data?.ok || !data.candidates.length) return null;
+  const tiles = tilePercents(data);
+  for (const [key, t] of tiles)
+    if (!t.actual && !t.best && Math.round(t.pct * 100) < 1)
+      tiles.delete(key);
+  return { seat: data.seat, tiles };
+}
+function pctLabelEl(t) {
+  const el = document.createElement('div');
+  el.className = 'pct-label' + (t.actual ? ' actual' : '');
+  el.textContent = (t.best ? '★' : '') + (t.pct == null ? '実際'
+    : (t.reach > t.dahai ? '立直 ' : '打牌 ') + Math.round(t.pct * 100));
+  return el;
+}
+// Which rendered instance carries each tile type's label:
+// candidates are type-level, so one instance is designated --
+// an exact physical match (red five included) in the hand
+// first, then the drawn tile, then any copy.
+function designateLabels(instances, tiles) {
+  const base = n => n.replace(/r$/, '');
+  const chosen = new Map(); // instance index -> label data
+  for (const [key, t] of tiles) {
+    const cands = instances
+      .map((inst, i) => ({ inst, i }))
+      .filter(x => base(x.inst.name) === key);
+    if (!cands.length) continue;
+    const pick = cands.find(x => x.inst.name === t.pai && !x.inst.isDrawn) ||
+      cands.find(x => x.inst.name === t.pai) ||
+      cands.find(x => !x.inst.isDrawn) || cands[0];
+    chosen.set(pick.i, t);
+  }
+  return chosen;
+}
+
 function renderHands() {
   const mine = $('hand0'), hr = $('handR'), hl = $('handL');
   mine.innerHTML = ''; hr.innerHTML = ''; hl.innerHTML = '';
@@ -1818,9 +2217,24 @@ function renderHands() {
   };
   const conceal = S.drawTenpai && !S.drawTenpai[S.me] && !replay?.open;
   const sorted = sortHand(reveal || S.myHand);
-  sorted.forEach((name, i) => mine.appendChild(mkMine(conceal ? '?' : name, i)));
   const drawn = reveal ? S.revealPai[S.me] : locked ? view.drawn : S.myDrawn;
-  if (drawn) mine.appendChild(mkMine(conceal ? '?' : drawn, sorted.length, true));
+  const labels = analysisLabels();
+  const myLabels = labels && labels.seat === S.me && !reveal && !conceal
+    ? designateLabels(sorted.map(name => ({ name }))
+        .concat(drawn ? [{ name: drawn, isDrawn: true }] : []), labels.tiles)
+    : new Map();
+  const appendMine = (name, idx, isDrawn = false) => {
+    const t = mkMine(conceal ? '?' : name, idx, isDrawn);
+    const lab = myLabels.get(idx);
+    if (!lab) { mine.appendChild(t); return; }
+    const wrap = document.createElement('div');
+    wrap.className = 'tilewrap';
+    wrap.appendChild(pctLabelEl(lab));
+    wrap.appendChild(t);
+    mine.appendChild(wrap);
+  };
+  sorted.forEach((name, i) => appendMine(name, i));
+  if (drawn) appendMine(drawn, sorted.length, true);
   // Win and exhaustive-draw reveals take priority over replay visibility.
   for (const p of [0, 1, 2]) {
     if (p === S.me) continue;
@@ -1842,11 +2256,22 @@ function renderHands() {
         const i = tiles.indexOf(drawnName);
         if (i >= 0) { tiles.splice(i, 1); drawnTile = drawnName; }
       }
-      for (const name of sortHand(tiles))
-        box.appendChild(sideTileEl(name, 'sz-side', rel));
+      const sortedTiles = sortHand(tiles);
+      const sideLabels = labels && labels.seat === p
+        ? designateLabels(sortedTiles.map(name => ({ name }))
+            .concat(drawnTile ? [{ name: drawnTile, isDrawn: true }] : []),
+            labels.tiles)
+        : new Map();
+      sortedTiles.forEach((name, i) => {
+        const w = sideTileEl(name, 'sz-side', rel);
+        if (sideLabels.has(i)) w.appendChild(pctLabelEl(sideLabels.get(i)));
+        box.appendChild(w);
+      });
       if (drawnTile) {
         const w = sideTileEl(drawnTile, 'sz-side', rel);
         w.classList.add('drawn-out');
+        const lab = sideLabels.get(sortedTiles.length);
+        if (lab) w.appendChild(pctLabelEl(lab));
         box.appendChild(w);
       }
     } else {
@@ -2132,6 +2557,14 @@ function pumpQueue() {
 function sendAction(obj) {
   if (autoPaceTimer) { clearTimeout(autoPaceTimer); autoPaceTimer = null; }
   autoPaceReq = null;
+  // Passing a legal ron chance (pass, or calling instead) sets
+  // furiten exactly as the engine's notePassFuriten does: the
+  // ron option is only offered when ron is actually legal, yaku
+  // included. Riichi makes it permanent for the kyoku.
+  if (S && currentReq?.options?.ron && obj.action !== 'ron') {
+    if (S.riichi[S.me]) S.myRiichiFuriten = true;
+    else S.myTempFuriten = true;
+  }
   if (!sab) return;
   const bytes = new TextEncoder().encode(JSON.stringify(obj));
   sabU8.set(bytes, 8);
@@ -2196,6 +2629,12 @@ function onRequest(req) {
   currentReq = req;
   riichiArmed = false;
   selIdx = -1;
+  // Resync the JS-tracked furiten flags from the engine's view
+  // snapshot (present in every decision request).
+  if (S && req.view && 'furiten_temp' in req.view) {
+    S.myTempFuriten = !!req.view.furiten_temp;
+    S.myRiichiFuriten = !!req.view.furiten_riichi;
+  }
   // The turn glow follows decision windows too: a draw request
   // is my turn; a response window still belongs to the player
   // whose action is being answered.
@@ -2312,6 +2751,8 @@ function init() {
       $('startBtn').disabled = false;
     } else if (m.type === 'analysis') {
       showAnalysis(m);
+    } else if (m.type === 'furiten') {
+      showFuriten(m);
     } else if (m.type === 'load_failed') {
       showLoadFailure();
     } else if (S && m.game_id === gameId &&

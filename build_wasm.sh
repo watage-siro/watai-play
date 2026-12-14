@@ -25,7 +25,7 @@ COMMON=(-std=c++17 -O2 -fexceptions -Wall
         -I"$SANMA/engine" -I"$SANMA/sim" -I"$SANMA/third_party" -Iwasm
         --js-library wasm/bridge.js
         -sMODULARIZE=1 -sEXPORT_NAME=GameModule
-        "-sEXPORTED_FUNCTIONS=['_start_game','_analyze_position']"
+        "-sEXPORTED_FUNCTIONS=['_start_game','_analyze_position','_furiten_states']"
         "-sEXPORTED_RUNTIME_METHODS=['ccall']"
         -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=16777216)
 
