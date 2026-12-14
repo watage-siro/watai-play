@@ -461,6 +461,7 @@
   <div id="winPanel"></div>
   <div class="final" id="opening" style="display:flex">
     <button id="startBtn" disabled>対局開始</button>
+    <div style="font-size:2.6cqw; opacity:.75">ポン仮適用中（測定前）</div>
   </div>
   <div class="final" id="final">
     <div id="ranking"></div>
@@ -765,7 +766,7 @@ let oppHands = null;
 function freshKyoku() {
   return {
     scores: [35000, 35000, 35000], honba: 0, kyotaku: 0, dealer: 0,
-    bakaze: 'E', kyoku: 1, dora: [], remaining: 55,
+    bakaze: 'E', kyoku: 1, dora: [], remaining: 54,
     myHand: [], myDrawn: null, counts: [13, 13, 13],
     melds: [[], [], []], rivers: [[], [], []], nuki: [0, 0, 0],
     // Full discard history per seat, claimed discards included

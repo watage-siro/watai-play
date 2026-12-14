@@ -292,7 +292,7 @@ async function checkWorkerMessages(failures) {
   byId.center.click();
   forward();
   assert(byId.handR.children[13].classList.contains('drawn-out') &&
-    run('S.remaining === 54') && byId.waits.children.length === 2, 'draw separated and ignored for waits');
+    run('S.remaining === 53') && byId.waits.children.length === 2, 'draw separated and ignored for waits');
   const {analyzeBtn, analysis} = byId;
   assert(!analyzeBtn.disabled, 'nuki decision enabled');
   analyzeBtn.click();

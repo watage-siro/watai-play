@@ -40,7 +40,7 @@ struct Replay {
         table.pool = start.at("kyotaku");
         table.scores = start.at("scores").get<std::array<int, 3>>();
         table.doraIndicators.push_back(tile(start.at("dora_marker")).type);
-        table.drawable = 55;
+        table.drawable = 54; // B4: 15-tile dead wall
         for (int p = 0; p < 3; ++p) {
             for (const auto& name : start.at("tehai").at(p))
                 hands[p].push_back(tile(name));
@@ -272,8 +272,11 @@ json ranked(const View& v, const json& trace) {
         }
     };
     // A fallback trace can retain partially priced candidates, including
-    // default zeroes. They are not a usable evaluation.
-    if (trace.at("fallback")) return json::array();
+    // default zeroes. They are not a usable evaluation. Phase 5
+    // fallback traces (type defense_phase5_fallback, no EV values)
+    // are likewise not an evaluation.
+    if (!trace.contains("fallback") || trace.at("fallback"))
+        return json::array();
     std::vector<Row> rows;
     // The trace omits safe_count from the riichi rows. Both modes leave
     // exactly the same safe tiles after discarding the same tile.
@@ -301,6 +304,21 @@ json ranked(const View& v, const json& trace) {
     json result = json::array();
     for (const auto& row : rows) result.push_back(row.data);
     return result;
+}
+
+// The trace stream can carry several JSONL records (a phase 5
+// fallback record paired with a defense_decision record). Only
+// the defense_decision record holds candidate EVs.
+json rankedFromTrace(const View& v, const std::string& text) {
+    std::istringstream lines(text);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+        json trace = json::parse(line);
+        if (trace.value("type", "") == "defense_decision")
+            return ranked(v, trace);
+    }
+    return json::array();
 }
 
 json analyze(const char* log, int pos, bool allowReference) {
@@ -346,11 +364,13 @@ json analyze(const char* log, int pos, bool allowReference) {
     std::ostringstream out;
     auto profile = evSimProfile();
     profile.defense = profile.defenseTrace = true;
+    // Match the live bot profile (provisional pon ON, 2026-12-15).
+    profile.pon = true;
     profile.defenseTraceOut = &out;
     EvPlayer bot(profile);
     auto action = bot.onDraw(v);
     json candidates = json::array();
-    if (!out.str().empty()) candidates = ranked(v, json::parse(out.str()));
+    candidates = rankedFromTrace(v, out.str());
     std::string note;
     const bool bypass = bot.defenseCounters().bypassHighShanten;
     bool reference = false;
@@ -366,11 +386,10 @@ json analyze(const char* log, int pos, bool allowReference) {
         refProfile.defenseTraceOut = &refOut;
         EvPlayer ref(refProfile);
         ref.onDraw(v);
-        if (!refOut.str().empty())
-            candidates = ranked(v, json::parse(refOut.str()));
+        candidates = rankedFromTrace(v, refOut.str());
         if (!candidates.empty()) {
             reference = true;
-            note = "高向聴バイパス（botはヒューリスティック選択。下は参考評価）";
+            note = "高向聴バイパス（botはフェーズ5代替選択。下は参考評価）";
         }
     }
     if (candidates.empty()) {
@@ -382,8 +401,8 @@ json analyze(const char* log, int pos, bool allowReference) {
         else if (action.type == ActType::Kakan) note = "加槓";
         else if (v.riichi[p]) note = "立直後のツモ切り固定";
         else if (bypass && !allowReference)
-            note = "高向聴バイパス（botはヒューリスティック選択。参考評価は単独解析で）";
-        else if (bypass) note = "高向聴バイパス（ヒューリスティック）";
+            note = "高向聴バイパス（botはフェーズ5代替選択。参考評価は単独解析で）";
+        else if (bypass) note = "高向聴バイパス（フェーズ5代替選択）";
         else note = "評価失敗のため代替選択";
     }
     return {{"ok",true},{"seat",p},{"actual",actual},{"botAction",decision(v,action)},

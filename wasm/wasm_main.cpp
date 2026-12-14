@@ -204,7 +204,7 @@ private:
             lastSit_[p] = Sit::None;
         }
         callsMade_ = 0;
-        drawable_ = 55; // 108 - 14 dead wall - 39 dealt
+        drawable_ = 54; // 108 - 15 dead wall - 39 dealt (B4 wall model)
         rinshanPending_ = -1;
         rebuildWall();
         ++kyokuOrdinal_;
@@ -243,7 +243,7 @@ private:
         std::mt19937_64 rng(wallSeed);
         std::shuffle(wall_.begin(), wall_.end(), rng);
         if (wall_.size() != 108) return;
-        if (doraInd_.empty() || wall_[98].type != doraInd_[0]) return;
+        if (doraInd_.empty() || wall_[97].type != doraInd_[0]) return;
         for (int p = 0; p < 3; ++p) {
             if (hand_[p].size() != 13) return;
             for (int i = 0; i < 13; ++i) {
@@ -257,13 +257,15 @@ private:
     }
 
     // Ura-dora indicator types for the indicators revealed so
-    // far (dead wall slots 99, 101, ...), mirroring the engine's
-    // uraTypes(). Empty when the wall rebuild did not verify.
+    // far. B4 wall model (sim/wall.h): dead wall is 15 tiles,
+    // indicator pair k sits at original slots 97-2k / 98-2k
+    // (replacements slide the dead wall without moving pairs).
+    // Empty when the wall rebuild did not verify.
     std::vector<int> uraIndicatorTypes() const {
         std::vector<int> v;
         if (!wallOk_) return v;
         for (size_t k = 0; k < doraInd_.size(); ++k)
-            v.push_back(wall_[99 + 2 * k].type);
+            v.push_back(wall_[98 - 2 * k].type);
         return v;
     }
 
@@ -629,7 +631,7 @@ private:
         json uraMarkers = json::array();
         if (riichi_[w] && wallOk_)
             for (size_t k = 0; k < doraInd_.size(); ++k)
-                uraMarkers.push_back(mjaiName(wall_[99 + 2 * k]));
+                uraMarkers.push_back(mjaiName(wall_[98 - 2 * k]));
         postJson({{"type", "hora_detail"},
                   {"actor", w},
                   {"han", han},
@@ -670,7 +672,7 @@ private:
     std::vector<PhysTile> wall_;
     bool wallOk_ = false;
     int callsMade_ = 0;
-    int drawable_ = 55;
+    int drawable_ = 54;
     int rinshanPending_ = -1;
 };
 
@@ -749,6 +751,10 @@ extern "C" void start_game(int seed, int humanSeat) {
     // common-T horizon default-on in the engine).
     EvProfile botProfile = evSimProfile();
     botProfile.defense = true;
+    // Provisional pon (user request 2026-12-15, pre-measurement):
+    // enable the C1 pon decision in live play for confirmation.
+    // Kan execution stays OFF (shadow only, integration on HOLD).
+    botProfile.pon = true;
     EvPlayer evA(botProfile);
     EvPlayer evB(botProfile);
     std::array<Player*, 3> lineup{};
